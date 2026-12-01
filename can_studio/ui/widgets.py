@@ -159,6 +159,7 @@ class LivePlotWidget(QWidget):
         self._cursor_pos: QPoint | None = None
         self._inspection_enabled = False
         self._legend_rows: list[tuple[QRectF, str]] = []
+        self._channel_menu_builder = None
         self._repaint_timer = QTimer(self)
         self._repaint_timer.setSingleShot(True)
         self._repaint_timer.setInterval(33)
@@ -351,6 +352,9 @@ class LivePlotWidget(QWidget):
 
     def _show_context_menu(self, global_pos: QPoint) -> None:
         menu = GlassMenu(self)
+        if self._channel_menu_builder is not None:
+            self._channel_menu_builder(menu)
+            menu.addSeparator()
         reset = menu.addAction("自动适应 / 复位视图")
         latest = menu.addAction("回到最新数据")
         show_all = menu.addAction("显示全部通道")
@@ -367,6 +371,10 @@ class LivePlotWidget(QWidget):
         elif chosen == hide_all:
             self._hidden = set(self._series)
             self.update()
+
+    def set_channel_menu_builder(self, builder) -> None:
+        """Let the window add channel-binding submenus to the right-click menu."""
+        self._channel_menu_builder = builder
 
     # -- painting ----------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -432,7 +440,11 @@ class LivePlotWidget(QWidget):
                 painter.setPen(QPen(self._colors.get(name, QColor("#08b9a1")), 1.7))
                 painter.drawPath(path)
         else:
-            message = "等待设备反馈，波形会实时显示在这里" if self._series else "连接总线后自动生成波形通道"
+            message = (
+                "已绑定通道，等待对应 ID 的数据"
+                if self._series
+                else "右键绑定通道：选择 ID → 信号"
+            )
             painter.setFont(QFont("Microsoft YaHei UI", 10))
             painter.drawText(plot, Qt.AlignmentFlag.AlignCenter, message)
 
@@ -733,6 +745,8 @@ class MotorCard(QFrame):
     target_changed = Signal(str, float)
     mode_changed = Signal(str, str)
     pid_requested = Signal(str)
+    zero_toggled = Signal(str, bool)
+    unbind_requested = Signal(int, bool)
 
     def __init__(self, device: Device, parent=None) -> None:
         super().__init__(parent)
@@ -759,10 +773,6 @@ class MotorCard(QFrame):
         name = QLabel(device.name)
         name.setStyleSheet("font-size:15px;font-weight:700;")
         header.addWidget(name)
-        model = QLabel(info.get("short", device.model))
-        model.setObjectName("muted")
-        model.setToolTip(str(info.get("name", device.model)))
-        header.addWidget(model)
         header.addStretch()
         self.mode_combo = QComboBox()
         for mode in device.control_modes:
@@ -777,6 +787,14 @@ class MotorCard(QFrame):
         self.status_chip = QLabel("离线")
         self.status_chip.setObjectName("chipOffline")
         header.addWidget(self.status_chip)
+        unbind = QPushButton("×", objectName="ghost")
+        unbind.setFixedWidth(22)
+        unbind.setToolTip("从仪表盘移除（设备还在设备库，右键它即可加回）")
+        unbind.setStyleSheet("padding:0;min-height:18px;font-size:15px;")
+        unbind.clicked.connect(
+            lambda: self.unbind_requested.emit(self.device.feedback_id, False)
+        )
+        header.addWidget(unbind)
         root.addLayout(header)
 
         body = QHBoxLayout()
@@ -838,6 +856,16 @@ class MotorCard(QFrame):
         self.target_label.setMinimumWidth(86)
         self.target_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         footer.addWidget(self.target_label)
+        self.zero_button = QPushButton("电流归零", objectName="ghost")
+        self.zero_button.setCheckable(True)
+        self.zero_button.setFixedWidth(76)
+        self.zero_button.setStyleSheet("padding:4px 4px;min-height:18px;")
+        self.zero_button.setToolTip("按下后持续把该电机的电流压到 0，再按一次恢复")
+        self.zero_button.toggled.connect(self._zero_toggled)
+        if device.is_dm:
+            self.zero_button.setEnabled(False)
+            self.zero_button.setToolTip("达妙电机请用「设备」页的专用「失能」命令")
+        footer.addWidget(self.zero_button)
         self.pid_button = QPushButton("参数", objectName="ghost")
         self.pid_button.setFixedWidth(54)
         self.pid_button.setStyleSheet("padding:4px 6px;min-height:18px;")
@@ -876,6 +904,29 @@ class MotorCard(QFrame):
         self.device.control_mode = mode
         self.apply_mode()
         self.mode_changed.emit(self.device.key, mode)
+
+    # -- current latch -----------------------------------------------------
+    def _zero_toggled(self, checked: bool) -> None:
+        self._style_zero_button(checked)
+        self.zero_toggled.emit(self.device.key, bool(checked))
+
+    def _style_zero_button(self, checked: bool) -> None:
+        self.zero_button.setText("恢复输出" if checked else "电流归零")
+        self.zero_button.setObjectName("danger" if checked else "ghost")
+        self.zero_button.style().unpolish(self.zero_button)
+        self.zero_button.style().polish(self.zero_button)
+        self.zero_button.setToolTip(
+            "电流已锁定为 0：再按一次恢复按目标输出"
+            if checked
+            else "按下后持续把该电机的电流压到 0，再按一次恢复"
+        )
+
+    def set_zero_latched(self, checked: bool) -> None:
+        checked = bool(checked)
+        blocked = self.zero_button.blockSignals(True)
+        self.zero_button.setChecked(checked)
+        self.zero_button.blockSignals(blocked)
+        self._style_zero_button(checked)
 
     # -- state -------------------------------------------------------------
     def update_state(self, metrics: dict[str, float], online: bool, error: int = 0) -> None:
@@ -955,3 +1006,176 @@ class MotorCard(QFrame):
             return
         self._touched = True
         self.target_changed.emit(self.device.key, target)
+
+
+MONITOR_METRICS = (
+    ("speed_rpm", "转速", "rpm", 0),
+    ("current_a", "电流", "A", 2),
+    ("temp_c", "温度", "°C", 0),
+    ("angle_deg", "机械角", "°", 1),
+    ("position_rad", "位置", "rad", 2),
+    ("velocity_rad_s", "速度", "rad/s", 1),
+    ("torque_nm", "力矩", "Nm", 2),
+    ("t_mos", "MOS 温度", "°C", 0),
+    ("t_rotor", "转子温度", "°C", 0),
+)
+
+
+class MonitorCard(QFrame):
+    """Read-only card for a manually bound CAN ID (no registered device needed)."""
+
+    unbind_requested = Signal(int, bool)
+
+    def __init__(self, can_id: int, extended: bool, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("motorCard")
+        self.can_id = int(can_id)
+        self.extended = bool(extended)
+        self._online = False
+        self._span = 9000.0
+        self.setMinimumWidth(330)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(15, 9, 15, 9)
+        root.setSpacing(4)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        self.dot = QLabel()
+        self.dot.setFixedSize(10, 10)
+        self.dot.setStyleSheet("background:#7c8cf8;border-radius:5px;")
+        header.addWidget(self.dot)
+        self.id_label = QLabel(
+            f"0x{self.can_id:08X}" if self.extended else f"0x{self.can_id:03X}"
+        )
+        self.id_label.setStyleSheet(
+            "font-size:15px;font-weight:700;font-family:'Cascadia Mono',Consolas;"
+        )
+        header.addWidget(self.id_label)
+        self.title_label = QLabel("")
+        self.title_label.setObjectName("muted")
+        header.addWidget(self.title_label)
+        header.addStretch()
+        self.status_chip = QLabel("离线")
+        self.status_chip.setObjectName("chipOffline")
+        header.addWidget(self.status_chip)
+        unbind = QPushButton("×", objectName="ghost")
+        unbind.setFixedWidth(22)
+        unbind.setToolTip("从仪表盘移除这个 ID")
+        unbind.setStyleSheet("padding:0;min-height:18px;font-size:15px;")
+        unbind.clicked.connect(
+            lambda: self.unbind_requested.emit(self.can_id, self.extended)
+        )
+        header.addWidget(unbind)
+        root.addLayout(header)
+
+        body = QHBoxLayout()
+        body.setSpacing(10)
+        self.gauge = GaugeWidget()
+        self.gauge.set_color("#7c8cf8")
+        self.gauge.set_range(-9000.0, 9000.0)
+        self.gauge.set_caption("转速", "rpm")
+        body.addWidget(self.gauge, 1)
+
+        rows = QVBoxLayout()
+        rows.setSpacing(3)
+        self.metric_rows: list[tuple[QLabel, QLabel, QLabel]] = []
+        for _ in range(3):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            title = QLabel("")
+            title.setObjectName("muted")
+            row.addWidget(title)
+            row.addStretch()
+            value = QLabel("—")
+            value.setObjectName("mono")
+            value.setStyleSheet("font-weight:650;")
+            value.setMinimumWidth(64)
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(value)
+            unit = QLabel("")
+            unit.setObjectName("muted")
+            unit.setFixedWidth(46)
+            row.addWidget(unit)
+            rows.addLayout(row)
+            self.metric_rows.append((title, value, unit))
+        rows.addStretch()
+        body.addLayout(rows, 1)
+        root.addLayout(body)
+        self.update_metrics({}, "等待帧", False)
+
+    def update_metrics(
+        self, metrics: dict[str, float], title: str, online: bool
+    ) -> None:
+        self._online = bool(online)
+        self.title_label.setText(title or "未知帧")
+        self.gauge.setVisible(bool(metrics))
+        if online:
+            self.status_chip.setText("在线")
+            self.status_chip.setObjectName("chipOnline")
+        else:
+            self.status_chip.setText("离线")
+            self.status_chip.setObjectName("chipOffline")
+        self.status_chip.style().unpolish(self.status_chip)
+        self.status_chip.style().polish(self.status_chip)
+
+        if "position_rad" in metrics and "speed_rpm" not in metrics:
+            self.gauge.set_caption("位置", "rad")
+            self.gauge.set_range(-12.5, 12.5)
+            self.gauge.set_value(metrics.get("position_rad", 0.0))
+        elif "speed_rpm" in metrics:
+            self.gauge.set_caption("转速", "rpm")
+            self.gauge.set_range(-self._span, self._span)
+            self.gauge.set_value(metrics.get("speed_rpm", 0.0))
+        else:
+            first = next(
+                (
+                    (key, label, unit)
+                    for key, label, unit, _decimals in MONITOR_METRICS
+                    if key in metrics
+                ),
+                None,
+            )
+            if first is None:
+                self.gauge.set_value(0.0)
+            else:
+                key, label, unit = first
+                value = float(metrics.get(key, 0.0))
+                self._span = max(self._span, abs(value) * 1.3)
+                self.gauge.set_caption(label, unit)
+                self.gauge.set_range(-self._span, self._span)
+                self.gauge.set_value(value)
+
+        picked = [
+            (label, unit, decimals, metrics[key])
+            for key, label, unit, decimals in MONITOR_METRICS
+            if key in metrics
+        ][:3]
+        if not picked:
+            for index, (title_label, value_label, unit_label) in enumerate(self.metric_rows):
+                title_label.setText("等待数据" if index == 0 else "")
+                value_label.setText("")
+                unit_label.setText("")
+            return
+        for index, (title_label, value_label, unit_label) in enumerate(self.metric_rows):
+            if index < len(picked):
+                label, unit, decimals, value = picked[index]
+                title_label.setText(label)
+                value_label.setText(f"{value:,.{decimals}f}")
+                unit_label.setText(unit)
+            else:
+                title_label.setText("—")
+                value_label.setText("—")
+                unit_label.setText("")
+
+    def mark_offline(self) -> None:
+        if not self._online:
+            return
+        self._online = False
+        self.status_chip.setText("离线")
+        self.status_chip.setObjectName("chipOffline")
+        self.status_chip.style().unpolish(self.status_chip)
+        self.status_chip.style().polish(self.status_chip)
+        for _title, value_label, _unit in self.metric_rows:
+            value_label.setText("—")

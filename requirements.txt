@@ -1,3 +1,4 @@
 PySide6-Essentials>=6.8,<6.12
-# 可选：连接真实 USB-CAN 适配器时安装
+# 可选：COM 口 SLCAN 适配器已内置支持，无需下面这项
+# 只有接 PCAN / Kvaser / Vector 等非串口适配器时才需要
 # python-can>=4.3

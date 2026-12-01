@@ -28,11 +28,13 @@ from ..core.protocols import (
     Rig,
     model_info,
 )
+from .widgets import GlassMenu
 
 
 class DevicePanel(QWidget):
     add_requested = Signal()
     remove_requested = Signal(str)
+    dashboard_requested = Signal(str)
     control_toggled = Signal(bool)
     emergency_requested = Signal()
     zero_requested = Signal()
@@ -46,13 +48,17 @@ class DevicePanel(QWidget):
         self._states: dict[str, dict] = {}
         self._targets: dict[str, float] = {}
         self._online: set[str] = set()
+        self._dash_ids: set[tuple[int, bool]] = set()
         self.setMinimumWidth(300)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
         root.addWidget(QLabel("设备库", objectName="sectionTitle"))
-        hint = QLabel("登记设备后即可自动解码反馈、生成仪表盘和闭环控制", objectName="muted")
+        hint = QLabel(
+            "设备库来自「解析」：选中一台电机，点「添加设备」放到左侧仪表盘",
+            objectName="muted",
+        )
         hint.setWordWrap(True)
         root.addWidget(hint)
 
@@ -60,10 +66,13 @@ class DevicePanel(QWidget):
         self.device_list.setMinimumHeight(120)
         self.device_list.setMaximumHeight(210)
         self.device_list.currentItemChanged.connect(self._selection_changed)
+        self.device_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.device_list.customContextMenuRequested.connect(self._show_device_menu)
         root.addWidget(self.device_list)
 
         buttons = QHBoxLayout()
         self.add_button = QPushButton("添加设备")
+        self.add_button.setToolTip("把设备库选中的电机放到左侧仪表盘")
         self.add_button.clicked.connect(self.add_requested)
         buttons.addWidget(self.add_button)
         self.remove_button = QPushButton("删除", objectName="danger")
@@ -75,9 +84,9 @@ class DevicePanel(QWidget):
         empty_layout = QVBoxLayout(self.empty_box)
         empty_layout.setContentsMargins(12, 10, 12, 10)
         empty_layout.setSpacing(5)
-        empty_layout.addWidget(QLabel("型号即协议", objectName="muted"))
+        empty_layout.addWidget(QLabel("设备跟着数据走", objectName="muted"))
         for text in (
-            "选型号即完成登记：控制 ID、反馈 ID、单位与解码自动套用。",
+            "先在「实时帧流」收到帧，再到「解析」选中 ID、指定型号或位域。",
             "常见型号：M3508·C620、M2006·C610、GM6020、DM4310。",
             "没有硬件时点右上角「模拟模式」即可试跑。",
         ):
@@ -195,12 +204,10 @@ class DevicePanel(QWidget):
             pixmap.fill(QColor(device.color))
             item = QListWidgetItem(QIcon(pixmap), device.name)
             item.setData(Qt.ItemDataRole.UserRole, device.key)
-            item.setToolTip(
-                f"{model_info(device.model)['name']}\n控制 ID {device.can_id} · 反馈 ID 0x{device.feedback_id:03X}"
-            )
+            item.setToolTip(self._device_tip(device))
             self.device_list.addItem(item)
         if not rig.devices:
-            placeholder = QListWidgetItem("还没有设备 · 点下方「添加设备」")
+            placeholder = QListWidgetItem("还没有设备 · 去「解析」从收到的 ID 登记")
             placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
             self.device_list.addItem(placeholder)
         self.device_list.blockSignals(False)
@@ -217,6 +224,42 @@ class DevicePanel(QWidget):
             return ""
         data = item.data(Qt.ItemDataRole.UserRole)
         return str(data) if data else ""
+
+    def set_dashboard_ids(self, ids) -> None:
+        self._dash_ids = {(int(can_id), bool(extended)) for can_id, extended in ids}
+        for row in range(self.device_list.count()):
+            item = self.device_list.item(row)
+            key = item.data(Qt.ItemDataRole.UserRole)
+            device = self._rig.get(str(key)) if self._rig is not None and key else None
+            if device is not None:
+                item.setToolTip(self._device_tip(device))
+
+    def _device_tip(self, device: Device) -> str:
+        bound = (device.feedback_id, False) in self._dash_ids
+        state = "已在仪表盘上" if bound else "右键可显示到仪表盘"
+        return (
+            f"{model_info(device.model)['name']}\n"
+            f"控制 ID {device.can_id} · 反馈 ID 0x{device.feedback_id:03X}\n{state}"
+        )
+
+    def _show_device_menu(self, pos) -> None:
+        item = self.device_list.itemAt(pos)
+        if item is None or self._rig is None:
+            return
+        key = item.data(Qt.ItemDataRole.UserRole)
+        device = self._rig.get(str(key)) if key else None
+        if device is None:
+            return
+        self.device_list.setCurrentItem(item)
+        bound = (device.feedback_id, False) in self._dash_ids
+        menu = GlassMenu(self)
+        menu.addAction(
+            "从仪表盘移除" if bound else "显示到仪表盘",
+            lambda: self.dashboard_requested.emit(device.key),
+        )
+        menu.addSeparator()
+        menu.addAction("删除设备", lambda: self.remove_requested.emit(device.key))
+        menu.exec(self.device_list.viewport().mapToGlobal(pos))
 
     def selected_device(self) -> Device | None:
         if self._rig is None:
@@ -240,6 +283,7 @@ class DevicePanel(QWidget):
     def _refresh_visibility(self) -> None:
         device = self.selected_device()
         has_devices = self._rig is not None and bool(self._rig.devices)
+        self.remove_button.setEnabled(device is not None)
         self.detail_card.setVisible(device is not None)
         self.control_box.setVisible(has_devices)
         self.special_box.setVisible(device is not None and device.is_dm)

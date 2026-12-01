@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -17,6 +19,24 @@ from PySide6.QtWidgets import (
 
 from ..core.control import MODE_LABELS, PidGains
 from ..core.protocols import Device
+
+
+class GainBox(QDoubleSpinBox):
+    """Gain field without arrows; double-click selects the whole number."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        edit = self.lineEdit()
+        if edit is not None:
+            edit.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.lineEdit() and event.type() == QEvent.Type.MouseButtonDblClick:
+            self.lineEdit().selectAll()
+            return True
+        return super().eventFilter(obj, event)
 
 
 class PidDialog(QDialog):
@@ -94,7 +114,7 @@ class PidDialog(QDialog):
 
     def _gain_card(
         self, root: QVBoxLayout, title: str, gains: PidGains
-    ) -> tuple[QFrame, list[QDoubleSpinBox]]:
+    ) -> tuple[QFrame, list[GainBox]]:
         card = QFrame(objectName="composerCard")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(12, 9, 12, 9)
@@ -103,18 +123,19 @@ class PidDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(4)
-        boxes: list[QDoubleSpinBox] = []
+        boxes: list[GainBox] = []
         for column, (name, value) in enumerate(
             (("Kp", gains.kp), ("Ki", gains.ki), ("Kd", gains.kd))
         ):
             grid.addWidget(QLabel(name, objectName="hint"), 0, column)
-            box = QDoubleSpinBox()
+            box = GainBox()
             box.setDecimals(6)
             box.setRange(-1_000_000.0, 1_000_000.0)
             box.setSingleStep(0.001)
             box.setValue(float(value))
             box.setKeyboardTracking(False)
             box.setFixedWidth(132)
+            box.setToolTip("双击全选后直接输入数值")
             grid.addWidget(box, 1, column)
             boxes.append(box)
         layout.addLayout(grid)

@@ -5,6 +5,7 @@ from pathlib import Path
 LIGHT_STYLE = r"""
 * { outline: none; }
 QMainWindow, QWidget { background: #eef1f5; color: #253247; }
+QLabel { background: transparent; }
 QToolTip { background: rgba(38, 54, 74, 238); color: #ffffff; border: none; border-radius: 7px; padding: 7px 9px; }
 QFrame#topBar, QFrame#statusCard, QFrame#panel, QFrame#composerCard, QFrame#motorCard, QFrame#healthCard {
     background: rgba(255, 255, 255, 235); border: 1px solid rgba(207, 217, 228, 220); border-radius: 13px;
@@ -102,6 +103,7 @@ QDialog { background: #f6f8fa; }
 DARK_STYLE = r"""
 * { outline: none; }
 QMainWindow, QWidget { background: #0c111b; color: #dce5f2; }
+QLabel { background: transparent; }
 QToolTip { background: rgba(32, 42, 58, 238); color: #eef5ff; border: 1px solid #384962; border-radius: 7px; padding: 7px 9px; }
 QFrame#topBar, QFrame#statusCard, QFrame#panel, QFrame#composerCard, QFrame#motorCard, QFrame#healthCard {
     background: rgba(18, 26, 39, 235); border: 1px solid rgba(43, 59, 80, 220); border-radius: 13px;

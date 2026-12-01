@@ -7,14 +7,20 @@ from pathlib import Path
 import time
 
 from PySide6.QtCore import QModelIndex, QSortFilterProxyModel, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QCloseEvent, QFont, QStandardItem, QStandardItemModel
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QCloseEvent,
+    QCursor,
+    QFont,
+    QStandardItem,
+    QStandardItemModel,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -43,6 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.bus import CanBackend, create_backend
+from ..core.slcan import SERIAL_BAUDS, available_ports
 from ..core.can_codec import (
     CanFrame,
     DIR_REPLAY,
@@ -53,13 +60,11 @@ from ..core.can_codec import (
     parse_id_text,
 )
 from ..core.protocols import (
-    DEVICE_COLORS,
     DM_CLEAR_ERROR,
     DM_DISABLE,
     DM_ENABLE,
     DM_SET_ZERO,
     MODEL_INFO,
-    MODEL_ORDER,
     DecodedFrame,
     Device,
     Rig,
@@ -80,9 +85,35 @@ from .record_panel import RecordPanel
 from .styles import style_for
 from .widgets import (
     BitMatrixWidget,
+    GlassMenu,
     HorizontalTextSideTabBar,
     LivePlotWidget,
+    MonitorCard,
     MotorCard,
+)
+
+
+PLOT_COLORS = (
+    "#0ea5a4",
+    "#4f7cff",
+    "#e8a33d",
+    "#ef476f",
+    "#8b5cf6",
+    "#2bb673",
+    "#e0679b",
+    "#3aa9d8",
+)
+
+PLOT_FIELD_LABELS = (
+    ("speed_rpm", "转速"),
+    ("current_a", "电流"),
+    ("temp_c", "温度"),
+    ("angle_deg", "机械角"),
+    ("position_rad", "位置"),
+    ("velocity_rad_s", "速度"),
+    ("torque_nm", "力矩"),
+    ("t_mos", "MOS 温度"),
+    ("t_rotor", "转子温度"),
 )
 
 
@@ -141,14 +172,18 @@ class MainWindow(QMainWindow):
         self.last_seen: dict[str, float] = {}
         self.targets: dict[str, float] = {}
         self.cards: dict[str, MotorCard] = {}
+        self.monitor_cards: dict[tuple[int, bool], MonitorCard] = {}
         self._angle_total: dict[str, float] = {}
         self._prev_angle: dict[str, float] = {}
         self._pid_loops: dict[tuple[str, str], PidLoop] = {}
+        self._force_zero: set[str] = set()
         self._demo_keys: set[str] = set()
+        self._demo_dash_ids: list[tuple[int, bool]] = []
         self._sim_guard = False
         self._detail_frame: CanFrame | None = None
         self._paused = False
         self._manual_stop = False
+        self._renaming = False
 
         self.control_active = False
         self.control_period = max(5, self.settings.number("control/period", 20))
@@ -160,6 +195,9 @@ class MainWindow(QMainWindow):
         self._last_frames: dict[tuple, CanFrame] = {}
         self._row_index: dict[tuple, int] = {}
         self._dirty_keys: set[tuple] = set()
+        self._dash_ids: list[tuple[int, bool]] = self._load_dash_ids()
+        self._plot_bindings: dict[str, dict] = {}
+        self._plot_index: dict[tuple, list[str]] = {}
 
         self.rx_frames = 0
         self.tx_frames = 0
@@ -184,6 +222,13 @@ class MainWindow(QMainWindow):
         self._interface = self.settings.text("bus/interface", "pcan")
         self._channel = self.settings.text("bus/channel", "")
         self._sample_point = self.settings.text("bus/sample_point", "87.5")
+        self._serial_port = self.settings.text("bus/serial_port", "")
+        self._serial_baud = self.settings.number("bus/serial_baud", 115_200)
+        self._listen_only = self.settings.flag("bus/listen_only", False)
+        self._pre_sim_backend: dict[str, object] | None = None
+        self._port_guard = False
+        self._decode_refresh_at = 0.0
+        self._detail_visible = self.settings.flag("ui/detail_visible", True)
         self._active_view = self.settings.number("ui/view", 0)
 
         self.setWindowTitle("CAN Studio · 电机调试台")
@@ -191,6 +236,7 @@ class MainWindow(QMainWindow):
         self.resize(1380, 860)
         self.setMinimumSize(1120, 700)
         self._build_ui()
+        self._restore_plot_bindings()
         self._apply_theme(save=False)
         self.device_panel.set_rig(self.rig)
         self._rebuild_cards()
@@ -199,16 +245,20 @@ class MainWindow(QMainWindow):
         self._set_connection_state(False, "未连接总线")
 
         self._ui_timer = QTimer(self)
+        self._ui_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._ui_timer.setInterval(120)
         self._ui_timer.timeout.connect(self._refresh_ui)
         self._ui_timer.start()
 
         self._health_timer = QTimer(self)
+        self._health_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._health_timer.setInterval(1000)
         self._health_timer.timeout.connect(self._refresh_health)
         self._health_timer.start()
 
+        self._control_last = time.perf_counter()
         self._control_timer = QTimer(self)
+        self._control_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._control_timer.setInterval(self.control_period)
         self._control_timer.timeout.connect(self._control_tick)
 
@@ -242,7 +292,7 @@ class MainWindow(QMainWindow):
 
         status = QStatusBar()
         status.setSizeGripEnabled(False)
-        self.status_label = QLabel("就绪 · 在「设备」页添加电机并连接总线；没有硬件可点「模拟模式」试用")
+        self.status_label = QLabel("就绪 · 连接总线收到数据后，到「解析」页登记 ID；没有硬件可点「模拟模式」试用")
         status.addWidget(self.status_label, 1)
         self.counter_label = QLabel("RX 0   TX 0")
         self.counter_label.setObjectName("muted")
@@ -271,6 +321,22 @@ class MainWindow(QMainWindow):
         self.backend_chip = QLabel("未连接")
         self.backend_chip.setObjectName("chipOffline")
         layout.addWidget(self.backend_chip)
+
+        self.port_combo = QComboBox()
+        self.port_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.port_combo.setMinimumWidth(220)
+        self.port_combo.setMaximumWidth(320)
+        self.port_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.port_combo.setToolTip("选择 USB-CAN 适配器占用的 COM 口；选中后使用真实硬件")
+        self.port_combo.currentIndexChanged.connect(self._port_selected)
+        layout.addWidget(self.port_combo)
+        self.refresh_ports_button = QPushButton("刷新端口", objectName="ghost")
+        self.refresh_ports_button.setFixedWidth(78)
+        self.refresh_ports_button.setStyleSheet("padding: 4px 2px;")
+        self.refresh_ports_button.setToolTip("重新扫描本机串口（USB-CAN 插拔后点这里）")
+        self.refresh_ports_button.clicked.connect(lambda: self._refresh_ports(show_status=True))
+        layout.addWidget(self.refresh_ports_button)
+        self._refresh_ports()
 
         self.sim_button = QPushButton("模拟模式")
         self.sim_button.setCheckable(True)
@@ -328,8 +394,13 @@ class MainWindow(QMainWindow):
         self.pause_button.setCheckable(True)
         self.pause_button.toggled.connect(self._toggle_pause)
         tools.addWidget(self.pause_button)
+        self.detail_toggle = QPushButton("隐藏详情", objectName="ghost", checkable=True)
+        self.detail_toggle.setChecked(self._detail_visible)
+        self.detail_toggle.setToolTip("收起帧详情，让帧表占满主视图；设置会记住这个选择")
+        tools.addWidget(self.detail_toggle)
         clear_button = QPushButton("清空", objectName="danger")
-        clear_button.clicked.connect(self.clear_view_data)
+        clear_button.setToolTip("清空帧数据，并移除由这些 ID 产生的设备、解析与绑定")
+        clear_button.clicked.connect(self._clear_session)
         tools.addWidget(clear_button)
         layout.addWidget(toolbar)
 
@@ -400,11 +471,17 @@ class MainWindow(QMainWindow):
         self.frame_table = QTableView()
         self.frame_table.setModel(self.frame_proxy)
         self._setup_table(self.frame_table, (1,))
+        self.frame_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+        )
+        self.frame_model.itemChanged.connect(self._frame_item_changed)
         for column, width in enumerate((82, 0, 54, 76, 80, 72, 198, 108)):
             if width:
                 self.frame_table.setColumnWidth(column, width)
         self.frame_table.setToolTip("同一 ID 只保留一行，收到新帧就地更新数值，不追加、不滚动")
         self.frame_table.selectionModel().selectionChanged.connect(self._show_selected_row)
+        self.frame_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.frame_table.customContextMenuRequested.connect(self._show_frame_menu)
         self.frame_splitter.addWidget(self.frame_table)
 
         detail = QWidget()
@@ -425,10 +502,6 @@ class MainWindow(QMainWindow):
         self.filter_id_button.setEnabled(False)
         self.filter_id_button.clicked.connect(self._filter_detail_id)
         head.addWidget(self.filter_id_button)
-        self.register_button = QPushButton("登记为设备")
-        self.register_button.setEnabled(False)
-        self.register_button.clicked.connect(self._register_detail_device)
-        head.addWidget(self.register_button)
         detail_layout.addLayout(head)
 
         content = QHBoxLayout()
@@ -461,12 +534,21 @@ class MainWindow(QMainWindow):
         side.addStretch()
         content.addLayout(side, 1)
         detail_layout.addLayout(content)
+        self.detail_panel = detail
         self.frame_splitter.addWidget(detail)
         self.frame_splitter.setStretchFactor(0, 3)
         self.frame_splitter.setStretchFactor(1, 2)
         self.frame_splitter.setSizes([420, 250])
+        self.detail_panel.setVisible(self._detail_visible)
+        self.detail_toggle.toggled.connect(self._toggle_detail)
         page_layout.addWidget(self.frame_splitter, 1)
         return page
+
+    def _toggle_detail(self, visible: bool) -> None:
+        self.detail_panel.setVisible(bool(visible))
+        self.detail_toggle.setText("隐藏详情" if visible else "显示详情")
+        self._detail_visible = bool(visible)
+        self.settings.set("ui/detail_visible", self._detail_visible)
 
     def _build_dashboard_view(self) -> QWidget:
         page = QWidget()
@@ -482,9 +564,10 @@ class MainWindow(QMainWindow):
         )
         header.addLayout(title_box)
         header.addStretch()
-        self.control_chip = QLabel("控制停止")
-        self.control_chip.setObjectName("chipOffline")
-        header.addWidget(self.control_chip)
+        self.bind_button = QPushButton("绑定 ID", objectName="ghost")
+        self.bind_button.setToolTip("把某个反馈 ID 绑定成仪表盘卡片；右键帧表的一行也可以绑定")
+        self.bind_button.clicked.connect(self._open_bind_menu)
+        header.addWidget(self.bind_button)
         self.dashboard_control_button = QPushButton("启动控制")
         self.dashboard_control_button.setCheckable(True)
         self.dashboard_control_button.setObjectName("accent")
@@ -505,7 +588,7 @@ class MainWindow(QMainWindow):
         self.card_scroll.setWidget(container)
         layout.addWidget(self.card_scroll, 1)
         self.dashboard_hint = QLabel(
-            "未登记设备。右侧「设备」页添加 M3508 / GM6020 / 达妙电机，或连接模拟器自动体验。",
+            "仪表盘只显示你显式绑定过的 ID · 右键帧表行或点「绑定 ID」添加",
             objectName="hint",
         )
         layout.addWidget(self.dashboard_hint)
@@ -521,7 +604,10 @@ class MainWindow(QMainWindow):
         title_box.setSpacing(1)
         title_box.addWidget(QLabel("实时波形", objectName="sectionTitle"))
         title_box.addWidget(
-            QLabel("点击图例显隐通道 · 滚轮缩放 · 拖拽回看 · 双击复位", objectName="muted")
+            QLabel(
+                "右键绑定通道（ID → 信号）· 点击图例显隐 · 滚轮缩放 · 拖拽回看 · 双击复位",
+                objectName="muted",
+            )
         )
         header.addLayout(title_box)
         header.addStretch()
@@ -533,6 +619,7 @@ class MainWindow(QMainWindow):
         header.addWidget(clear_button)
         layout.addLayout(header)
         self.plot = LivePlotWidget()
+        self.plot.set_channel_menu_builder(self._populate_channel_menu)
         saved = self.settings.document("ui/plot", None)
         if isinstance(saved, dict):
             self.plot.restore_view_state(saved)
@@ -589,29 +676,29 @@ class MainWindow(QMainWindow):
         self.right_tabs.setMinimumWidth(490)
         self.right_tabs.setMaximumWidth(660)
 
+        self.decode_panel = DecodePanel()
+        self.decode_panel.set_rules(self.rig.rules)
+        self.decode_panel.rules_changed.connect(self._rules_changed)
+        self.decode_panel.device_requested.connect(self._decode_device_requested)
+
         self.device_panel = DevicePanel()
         self.device_panel.period_spin.blockSignals(True)
         self.device_panel.period_spin.setValue(self.control_period)
         self.device_panel.period_spin.blockSignals(False)
-        self.device_panel.add_requested.connect(self._add_device_dialog)
+        self.device_panel.add_requested.connect(self._add_device_to_dash)
         self.device_panel.remove_requested.connect(self._remove_device)
+        self.device_panel.dashboard_requested.connect(self._toggle_device_dash)
         self.device_panel.control_toggled.connect(self._toggle_control)
         self.device_panel.emergency_requested.connect(self.emergency_stop)
         self.device_panel.zero_requested.connect(self.zero_all_targets)
         self.device_panel.special_requested.connect(self._send_dm_special)
         self.device_panel.period_changed.connect(self._control_period_changed)
         self.device_panel.selection_changed.connect(self._device_selected)
-        self.right_tabs.addTab(self._scroll_wrap(self.device_panel), "设备")
 
         self.composer_panel = ComposerPanel()
         self.composer_panel.set_rig(self.rig)
         self.composer_panel.send_requested.connect(self._send_composer_frame)
         self.composer_panel.periodic_changed.connect(self._composer_periodic_changed)
-
-        self.decode_panel = DecodePanel()
-        self.decode_panel.set_rules(self.rig.rules)
-        self.decode_panel.rules_changed.connect(self._rules_changed)
-        self.right_tabs.addTab(self._build_custom_tab(), "自定义帧")
 
         self.record_panel = RecordPanel()
         self.record_panel.record_toggled.connect(self._toggle_recording)
@@ -619,43 +706,17 @@ class MainWindow(QMainWindow):
         self.record_panel.clear_requested.connect(self._clear_recording)
         self.record_panel.replay_requested.connect(self._start_replay)
         self.record_panel.replay_stop_requested.connect(self._stop_replay)
-        self.right_tabs.addTab(self._scroll_wrap(self.record_panel), "录制")
 
-        self.right_tabs.addTab(self._scroll_wrap(self._build_settings_tab()), "设置")
-        self.right_tabs.setCurrentIndex(0)
+        self.tab_parse = self.right_tabs.addTab(self._scroll_wrap(self.decode_panel), "解析")
+        self.tab_devices = self.right_tabs.addTab(self._scroll_wrap(self.device_panel), "设备")
+        self.tab_send = self.right_tabs.addTab(self._scroll_wrap(self.composer_panel), "发送")
+        self.tab_record = self.right_tabs.addTab(self._scroll_wrap(self.record_panel), "录制")
+        self.tab_settings = self.right_tabs.addTab(
+            self._scroll_wrap(self._build_settings_tab()), "设置"
+        )
+        self.right_tabs.currentChanged.connect(self._on_right_tab_changed)
+        self.right_tabs.setCurrentIndex(self.tab_parse)
         return self.right_tabs
-
-    def _build_custom_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        head = QHBoxLayout()
-        head.setContentsMargins(14, 12, 14, 4)
-        head.setSpacing(8)
-        self.custom_tabs = QTabBar(objectName="mainViewTabs")
-        self.custom_tabs.setDrawBase(False)
-        self.custom_tabs.setExpanding(False)
-        self.custom_tabs.setUsesScrollButtons(False)
-        self.custom_tabs.addTab("发送")
-        self.custom_tabs.addTab("解析")
-        self.custom_tabs.currentChanged.connect(self._custom_tab_changed)
-        head.addWidget(self.custom_tabs)
-        head.addStretch()
-        layout.addLayout(head)
-
-        self.custom_stack = QStackedWidget()
-        self.custom_stack.addWidget(self._scroll_wrap(self.composer_panel))
-        self.custom_stack.addWidget(self._scroll_wrap(self.decode_panel))
-        layout.addWidget(self.custom_stack, 1)
-        return page
-
-    def _custom_tab_changed(self, index: int) -> None:
-        self.custom_stack.setCurrentIndex(index)
-
-    def _open_custom_tab(self, index: int) -> None:
-        self.right_tabs.setCurrentIndex(1)
-        self.custom_tabs.setCurrentIndex(index)
 
     def _build_settings_tab(self) -> QWidget:
         page = QWidget()
@@ -680,10 +741,25 @@ class MainWindow(QMainWindow):
         backend_form.setSpacing(6)
         self.backend_combo = QComboBox()
         self.backend_combo.addItem("内置模拟器（无需硬件）", "simulator")
+        self.backend_combo.addItem("串口 USB-CAN（SLCAN）", "slcan")
         self.backend_combo.addItem("硬件适配器（python-can）", "python-can")
         index = self.backend_combo.findData(self._backend_kind)
         self.backend_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.backend_combo.currentIndexChanged.connect(self._backend_kind_changed)
         backend_form.addRow("后端", self.backend_combo)
+
+        self.serial_baud_combo = QComboBox()
+        for baud in SERIAL_BAUDS:
+            self.serial_baud_combo.addItem(f"{baud} Bd（串口）", baud)
+        index = self.serial_baud_combo.findData(self._serial_baud)
+        self.serial_baud_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.serial_baud_combo.setToolTip("适配器与电脑之间的 UART 速率，常见 SLCAN 固件为 115200")
+        backend_form.addRow("串口速率", self.serial_baud_combo)
+
+        self.listen_only_check = QCheckBox("只听模式（不参与总线仲裁、不发送 ACK）")
+        self.listen_only_check.setChecked(self._listen_only)
+        self.listen_only_check.setToolTip("只读监听总线，适合抓包调试；启动闭环控制前请关闭")
+        backend_form.addRow("接收方式", self.listen_only_check)
 
         self.interface_combo = QComboBox()
         for name in ("pcan", "kvaser", "vector", "slcan", "socketcan", "ixxat", "usb2can"):
@@ -758,17 +834,9 @@ class MainWindow(QMainWindow):
     # Rig / preferences
     # ------------------------------------------------------------------
     def _load_rig(self) -> Rig:
-        document = self.settings.document("rig/document", None)
-        if isinstance(document, dict) and isinstance(document.get("devices"), list):
-            try:
-                rig = Rig()
-                rig.load_document(document)
-                if rig.devices or rig.rules:
-                    return rig
-            except (TypeError, ValueError):
-                pass
-        # A fresh install is a real-hardware tool: no demo motors until the
-        # user adds devices or switches on 模拟模式.
+        # The device library is rebuilt from the current data session, so a
+        # fresh launch starts empty: 模拟模式 or 收到的帧 create the devices.
+        self.settings.set_document("rig/document", {"devices": [], "rules": []})
         return Rig()
 
     def _save_rig(self) -> None:
@@ -784,10 +852,11 @@ class MainWindow(QMainWindow):
         self.device_panel.set_rig(self.rig)
         self.composer_panel.set_rig(self.rig)
         self._rebuild_cards()
-        self.plot.clear_all_series()
+        self.plot.clear()
+        for name, binding in self._plot_bindings.items():
+            self.plot.register_series(name, binding["color"], visible=True)
         self._clear_frame_rows()
-        self._id_stats.clear()
-        self._last_frames.clear()
+        self._dirty_keys.update(self._id_stats.keys())
         for key in list(self.states):
             if self.rig.get(key) is None:
                 self.states.pop(key, None)
@@ -798,6 +867,9 @@ class MainWindow(QMainWindow):
         for loop_key in list(self._pid_loops):
             if self.rig.get(loop_key[0]) is None:
                 self._pid_loops.pop(loop_key, None)
+        self._force_zero = {
+            key for key in self._force_zero if self.rig.get(key) is not None
+        }
 
     def _apply_rig(self, rig: Rig) -> None:
         self._stop_control(send_stop=False)
@@ -818,6 +890,13 @@ class MainWindow(QMainWindow):
         self.settings.set("ui/view", index)
         if index == 2:
             self.plot.update()
+
+    def _on_right_tab_changed(self, *_args) -> None:
+        # Panels hidden behind another tab are refreshed lazily; bring the
+        # newly visible one up to date immediately.
+        if hasattr(self, "counter_label"):
+            self._decode_refresh_at = 0.0
+            self._refresh_ui()
 
     def _apply_filters(self, *_args) -> None:
         self.frame_proxy.set_text(self.search_edit.text())
@@ -910,7 +989,7 @@ class MainWindow(QMainWindow):
                         "position_rad", 0.0
                     )
             if not self._paused and frame.direction != DIR_TX:
-                self._feed_plot(decoded)
+                self._feed_plot(key, decoded)
         if recorded and self.recorder.recording:
             self.recorder.add(recorded)
 
@@ -936,38 +1015,127 @@ class MainWindow(QMainWindow):
         entry["last"] = frame.timestamp
         entry["frame"] = frame
 
-    def _feed_plot(self, decoded: DecodedFrame) -> None:
-        if not decoded.device_key:
+    def _feed_plot(self, key: tuple, decoded: DecodedFrame) -> None:
+        """Push samples only for channels the user explicitly bound."""
+        names = self._plot_index.get(key)
+        if not names:
             return
-        device = self.rig.get(decoded.device_key)
-        if device is None or not decoded.metrics:
-            return
-        secondary = QColor(device.color).lighter(145).name()
-        if device.is_dm:
-            self._plot_sample(
-                f"{device.name} · 位置", decoded.metrics.get("position_rad", 0.0), device.color, True
-            )
-            self._plot_sample(
-                f"{device.name} · 速度",
-                decoded.metrics.get("velocity_rad_s", 0.0),
-                secondary,
-                False,
-            )
-        else:
-            self._plot_sample(
-                f"{device.name} · 转速", decoded.metrics.get("speed_rpm", 0.0), device.color, True
-            )
-            self._plot_sample(
-                f"{device.name} · 电流",
-                decoded.metrics.get("current_a", 0.0),
-                secondary,
-                False,
-            )
+        metrics = decoded.metrics
+        for name in names:
+            binding = self._plot_bindings.get(name)
+            if binding is None:
+                continue
+            value = metrics.get(binding["field"])
+            if value is None:
+                continue
+            self.plot.add_sample(name, float(value), binding["color"])
 
-    def _plot_sample(self, name: str, value: float, color: str, visible: bool) -> None:
-        if name not in self.plot.series_names():
-            self.plot.register_series(name, color, visible=visible)
-        self.plot.add_sample(name, value, color)
+    def _series_name(self, can_id: int, extended: bool, label: str) -> str:
+        prefix = f"0x{can_id:08X}" if extended else f"0x{can_id:03X}"
+        return f"{prefix} · {label}"
+
+    def _wave_fields(self, decoded: DecodedFrame) -> list[tuple[str, str]]:
+        if decoded.family == "custom":
+            fields: list[tuple[str, str]] = []
+            for index, (name, _value, unit) in enumerate(decoded.fields):
+                field = f"signal_{index}"
+                if field in decoded.metrics:
+                    fields.append((field, f"{name} {unit}".strip()))
+            return fields
+        return [
+            (field, label)
+            for field, label in PLOT_FIELD_LABELS
+            if field in decoded.metrics
+        ]
+
+    def _populate_channel_menu(self, menu: GlassMenu) -> None:
+        root = menu.addMenu("绑定波形通道")
+        ids = [key for key in self._id_stats if key[0] == DIR_RX]
+        if not ids:
+            empty = root.addAction("还没有收到帧，先连接总线")
+            empty.setEnabled(False)
+        for key in ids[:40]:
+            entry = self._id_stats.get(key) or {}
+            decoded = entry.get("decoded")
+            if decoded is None:
+                continue
+            fields = self._wave_fields(decoded)
+            if not fields:
+                continue
+            prefix = f"0x{key[1]:08X}" if key[2] else f"0x{key[1]:03X}"
+            sub = root.addMenu(f"{prefix} · {decoded.title}")
+            for field, label in fields:
+                name = self._series_name(key[1], key[2], label)
+                action = sub.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(name in self._plot_bindings)
+                action.toggled.connect(
+                    lambda checked, k=key, f=field, n=name, l=label: self._set_plot_binding(
+                        k, f, n, l, checked
+                    )
+                )
+        menu.addSeparator()
+        clear = menu.addAction("清空所有波形通道")
+        clear.setEnabled(bool(self._plot_bindings))
+        clear.triggered.connect(self._clear_plot_bindings)
+
+    def _set_plot_binding(
+        self, key: tuple, field: str, name: str, label: str, checked: bool
+    ) -> None:
+        if checked:
+            color = PLOT_COLORS[len(self._plot_bindings) % len(PLOT_COLORS)]
+            self._plot_bindings[name] = {
+                "key": key,
+                "field": field,
+                "label": label,
+                "color": color,
+            }
+            self.plot.register_series(name, color, visible=True)
+            entry = self._id_stats.get(key) or {}
+            decoded = entry.get("decoded")
+            if decoded is not None:
+                value = decoded.metrics.get(field)
+                if value is not None:
+                    self.plot.add_sample(name, float(value), color)
+            self.status_label.setText(f"已绑定波形通道 {name}")
+        else:
+            self._plot_bindings.pop(name, None)
+            self.plot.remove_series(name)
+            self.status_label.setText(f"已移除波形通道 {name}")
+        self._reindex_plot_bindings()
+        self._save_plot_bindings()
+
+    def _clear_plot_bindings(self) -> None:
+        for name in list(self._plot_bindings):
+            self._plot_bindings.pop(name, None)
+            self.plot.remove_series(name)
+        self._reindex_plot_bindings()
+        self._save_plot_bindings()
+        self.status_label.setText("波形通道已全部移除")
+
+    def _reindex_plot_bindings(self) -> None:
+        self._plot_index.clear()
+        for name, binding in self._plot_bindings.items():
+            self._plot_index.setdefault(binding["key"], []).append(name)
+
+    def _save_plot_bindings(self) -> None:
+        self.settings.set_document(
+            "ui/plot_bindings",
+            [
+                {
+                    "id": binding["key"][1],
+                    "extended": binding["key"][2],
+                    "field": binding["field"],
+                    "label": binding["label"],
+                }
+                for binding in self._plot_bindings.values()
+            ],
+        )
+
+    def _restore_plot_bindings(self) -> None:
+        # Channels also belong to the current data session, so start empty.
+        self.settings.set_document("ui/plot_bindings", [])
+
 
     def _create_row(self, key: tuple, entry: dict) -> int | None:
         if len(self._row_index) >= 400:
@@ -995,7 +1163,11 @@ class MainWindow(QMainWindow):
         items[0].setData(frame, Qt.ItemDataRole.UserRole)
         items[0].setToolTip("按方向 + ID 一行；数值随后续帧就地更新")
         items[1].setForeground(QBrush(QColor(id_color)))
-        items[1].setToolTip(decoded.subtitle)
+        if device is not None:
+            items[1].setEditable(True)
+            items[1].setToolTip(f"双击改名 · {decoded.subtitle}")
+        else:
+            items[1].setToolTip(decoded.subtitle)
         items[1].setData(bool(decoded.device_key), Qt.ItemDataRole.UserRole + 1)
         items[2].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         items[2].setForeground(QBrush(QColor(self._direction_color(frame.direction))))
@@ -1016,6 +1188,35 @@ class MainWindow(QMainWindow):
         # string on every frame made the row repaint and flicker.
         if item is not None and item.text() != text:
             item.setText(text)
+
+    def _frame_item_changed(self, item, _column=None) -> None:
+        """Double-click renamed a device: apply it to the rig."""
+        if self._renaming or item is None or item.column() != 1:
+            return
+        id_item = self.frame_model.item(item.row(), 0)
+        frame = id_item.data(Qt.ItemDataRole.UserRole) if id_item is not None else None
+        if not isinstance(frame, CanFrame) or frame.extended:
+            return
+        device = self.rig.device_for_feedback(frame.can_id)
+        if device is None:
+            return
+        name = item.text().strip()
+        if name == device.name:
+            return
+        if not name:
+            self._renaming = True
+            item.setText(device.name)
+            self._renaming = False
+            return
+        device.name = name
+        self._save_rig()
+        self.device_panel.set_rig(self.rig)
+        self._rebuild_cards()
+        for key, entry in self._id_stats.items():
+            if key[0] == DIR_RX and entry.get("frame") is not None:
+                entry["decoded"] = self._decode(entry["frame"])
+        self._dirty_keys.update(self._id_stats.keys())
+        self.status_label.setText(f"已把 0x{frame.can_id:03X} 改名为「{name}」")
 
     def _refresh_frame_rows(self) -> None:
         """Apply pending frames to their rows in place (no append, no re-sort)."""
@@ -1046,6 +1247,13 @@ class MainWindow(QMainWindow):
                     if row is None:
                         continue
                 frame = entry["frame"]
+                decoded = entry.get("decoded")
+                if (
+                    decoded is not None
+                    and self.frame_table.state()
+                    != QAbstractItemView.State.EditingState
+                ):
+                    self._set_cell(model.item(row, 1), decoded.title)
                 period = float(entry["period"])
                 self._set_cell(model.item(row, 3), f"{1.0 / period:.1f} Hz" if period > 0 else "—")
                 self._set_cell(
@@ -1111,19 +1319,12 @@ class MainWindow(QMainWindow):
         )
         self.copy_button.setEnabled(True)
         self.filter_id_button.setEnabled(True)
-        registerable = (
-            decoded.device_key is None
-            and frame.direction != DIR_TX
-            and not frame.extended
-            and (0x201 <= frame.can_id <= 0x20B or frame.can_id <= 0x7F)
-        )
-        self.register_button.setEnabled(registerable)
 
     def _copy_frame_to_composer(self) -> None:
         if self._detail_frame is None:
             return
         frame = self._detail_frame
-        self._open_custom_tab(0)
+        self.right_tabs.setCurrentIndex(self.tab_send)
         self.composer_panel.mode_combo.setCurrentIndex(3)
         self.composer_panel.raw_id.setText(f"{frame.can_id:X}")
         self.composer_panel.raw_extended.setChecked(frame.extended)
@@ -1135,28 +1336,6 @@ class MainWindow(QMainWindow):
         self.direction_combo.setCurrentIndex(0)
         self.search_edit.setText(f"{self._detail_frame.can_id:03X}")
         self.view_tabs.setCurrentIndex(0)
-
-    def _register_detail_device(self) -> None:
-        frame = self._detail_frame
-        if frame is None:
-            return
-        if 0x201 <= frame.can_id <= 0x20B:
-            suggest_can = frame.can_id - 0x200
-            suggest_feedback = frame.can_id
-            suggest_model = "m3508"
-        elif frame.can_id <= 0x7F:
-            suggest_can = frame.can_id
-            suggest_feedback = frame.can_id
-            suggest_model = "dm4310"
-        else:
-            suggest_can = frame.can_id
-            suggest_feedback = frame.can_id
-            suggest_model = "m3508"
-        self._open_device_dialog(
-            suggest_can_id=suggest_can,
-            suggest_feedback_id=suggest_feedback,
-            suggest_model=suggest_model,
-        )
 
     # ------------------------------------------------------------------
     # Periodic UI refresh
@@ -1171,10 +1350,17 @@ class MainWindow(QMainWindow):
                 card.update_state(state, True, int(state.get("error", 0)))
             else:
                 card.mark_offline()
-        self.device_panel.update_states(self.states, self.targets, online)
+        tab = self.right_tabs.currentIndex()
+        if tab == self.tab_devices:
+            self.device_panel.update_states(self.states, self.targets, online)
+        self._refresh_monitor_cards(now)
         self._refresh_frame_rows()
-        self._refresh_record_panel()
-        self._update_control_chip()
+        if tab == self.tab_parse and now >= self._decode_refresh_at:
+            self._refresh_decode_panel()
+            self._decode_refresh_at = now + 0.25
+        if tab == self.tab_record:
+            self._refresh_record_panel()
+        self._update_control_state()
         self.dashboard_stop_button.setEnabled(self.backend_open or self.control_active)
         self.counter_label.setText(f"RX {self.rx_frames:,}   TX {self.tx_frames:,}")
 
@@ -1193,6 +1379,37 @@ class MainWindow(QMainWindow):
         self.health_values["online"].setText(str(len(self.online)))
         self.health_values["errors"].setText(str(self.error_frames))
 
+    def _refresh_monitor_cards(self, now: float) -> None:
+        for (can_id, extended), card in self.monitor_cards.items():
+            entry = self._id_stats.get((DIR_RX, can_id, extended))
+            decoded = entry.get("decoded") if entry is not None else None
+            if entry is None or decoded is None:
+                card.mark_offline()
+                continue
+            card.update_metrics(
+                decoded.metrics, decoded.title, (now - float(entry["last"])) <= 1.2
+            )
+
+    def _refresh_decode_panel(self) -> None:
+        registered = {
+            (device.feedback_id, False): {"name": device.name, "model": device.model}
+            for device in self.rig.devices
+        }
+        rows: list[dict] = []
+        for (direction, can_id, extended), entry in self._id_stats.items():
+            if direction != DIR_RX:
+                continue
+            decoded = entry.get("decoded")
+            rows.append(
+                {
+                    "id": can_id,
+                    "extended": extended,
+                    "title": decoded.title if decoded is not None else "",
+                    "period": float(entry.get("period") or 0.0),
+                }
+            )
+        self.decode_panel.set_live_data(rows, registered)
+
     def _refresh_record_panel(self) -> None:
         recording = self.recorder.recording
         count = self.recorder.count
@@ -1209,42 +1426,164 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Dashboard cards
     # ------------------------------------------------------------------
+    def _load_dash_ids(self) -> list[tuple[int, bool]]:
+        # Bindings point at IDs of this data session; they are not restored.
+        self.settings.set_document("ui/dashboard_ids", [])
+        return []
+
+    def _save_dash_ids(self) -> None:
+        self.settings.set_document(
+            "ui/dashboard_ids",
+            [
+                {"id": can_id, "extended": extended}
+                for can_id, extended in self._dash_ids
+                if (can_id, extended) not in self._demo_dash_ids
+            ],
+        )
+
     def _rebuild_cards(self) -> None:
         while self.card_grid.count():
             item = self.card_grid.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
         self.cards.clear()
-        if not self.rig.devices:
+        self.monitor_cards.clear()
+        if hasattr(self, "device_panel"):
+            self.device_panel.set_dashboard_ids(self._dash_ids)
+
+        if not self._dash_ids:
             label = QLabel(
-                "还没有登记设备。\n在右侧「设备」页添加自己的电机（M3508 / M2006 / GM6020 / 达妙），\n"
-                "或点右上角「模拟模式」用演示电机试跑参数。",
+                "仪表盘为空。\n在「设备」页选一台电机，点「添加设备」放到这里；\n"
+                "还没有设备的话，到「解析」从收到的 ID 登记。",
                 objectName="muted",
             )
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.card_grid.addWidget(label, 0, 0, 1, 2)
             self.dashboard_hint.setText(
-                "提示：设备入库后仪表盘自动生成，控制模式与 PID 在卡片上设置。"
+                "仪表盘只显示你放上来的设备 · 设备页选中后点「添加设备」，或右键帧表一行绑定"
             )
             return
-        for index, device in enumerate(self.rig.devices):
-            card = MotorCard(device)
-            card.target_changed.connect(self._card_target_changed)
-            card.mode_changed.connect(self._card_mode_changed)
-            card.pid_requested.connect(self._card_pid_requested)
-            target = self.targets.get(device.key)
-            if target is not None:
-                card.set_target(target)
-            self.cards[device.key] = card
-            self.card_grid.addWidget(card, index // 2, index % 2)
+
+        devices = {device.feedback_id: device for device in self.rig.devices}
+        slot = 0
+        for can_id, extended in self._dash_ids:
+            device = devices.get(can_id) if not extended else None
+            if device is not None:
+                card = MotorCard(device)
+                card.target_changed.connect(self._card_target_changed)
+                card.mode_changed.connect(self._card_mode_changed)
+                card.pid_requested.connect(self._card_pid_requested)
+                card.zero_toggled.connect(self._card_zero_toggled)
+                card.set_zero_latched(device.key in self._force_zero)
+                card.unbind_requested.connect(self._unbind_dash_id)
+                target = self.targets.get(device.key)
+                if target is not None:
+                    card.set_target(target)
+                self.cards[device.key] = card
+            else:
+                card = MonitorCard(can_id, extended)
+                card.unbind_requested.connect(self._unbind_dash_id)
+                self.monitor_cards[(can_id, extended)] = card
+            self.card_grid.addWidget(card, slot // 2, slot % 2)
+            slot += 1
         self.card_grid.setColumnStretch(0, 1)
         self.card_grid.setColumnStretch(1, 1)
-        self.card_grid.setRowStretch((len(self.rig.devices) + 1) // 2, 1)
+        self.card_grid.setRowStretch((slot + 1) // 2, 1)
         self.dashboard_hint.setText(
-            f"已登记 {len(self.rig.devices)} 台设备 · 每张卡片可选直控 / 速度环 / 位置环 · "
-            f"启动控制后按 {self.control_period} ms 周期下发"
+            f"已绑定 {slot} 个 ID · 已登记设备 {len(self.cards)} 个可闭环控制，"
+            f"其余为只读观测 · 启动控制后按 {self.control_period} ms 周期下发"
         )
+
+    def _open_bind_menu(self) -> None:
+        menu = GlassMenu(self)
+        pending = [
+            key
+            for key in self._id_stats
+            if key[0] == DIR_RX and (key[1], key[2]) not in self._dash_ids
+        ]
+        if pending:
+            for key in pending[:40]:
+                entry = self._id_stats.get(key) or {}
+                decoded = entry.get("decoded")
+                title = decoded.title if decoded is not None else "未解码"
+                menu.addAction(
+                    f"0x{key[1]:03X} · {title}",
+                    lambda _checked=False, k=key: self._bind_dash_id(k[1], k[2]),
+                )
+            menu.addSeparator()
+        else:
+            has_rx = any(key[0] == DIR_RX for key in self._id_stats)
+            empty = menu.addAction(
+                "收到的 ID 都已在仪表盘上" if has_rx else "还没有收到可绑定的接收 ID"
+            )
+            empty.setEnabled(False)
+            menu.addSeparator()
+        menu.exec(QCursor.pos())
+
+    def _bind_dash_id(self, can_id: int, extended: bool) -> None:
+        entry = (int(can_id), bool(extended))
+        if entry in self._dash_ids:
+            self.status_label.setText(f"0x{entry[0]:03X} 已在仪表盘上")
+            return
+        self._dash_ids.append(entry)
+        self._save_dash_ids()
+        self._rebuild_cards()
+        self.status_label.setText(
+            f"已绑定 0x{entry[0]:03X} 到仪表盘 · 收到该 ID 的帧后开始显示"
+        )
+
+    def _toggle_device_dash(self, key: str) -> None:
+        device = self.rig.get(key)
+        if device is None:
+            return
+        entry = (device.feedback_id, False)
+        if entry in self._dash_ids:
+            self._unbind_dash_id(*entry)
+            return
+        self._bind_dash_id(*entry)
+        self.view_tabs.setCurrentIndex(1)
+        self.card_scroll.ensureWidgetVisible(self.cards[device.key])
+
+    def _unbind_dash_id(self, can_id: int, extended: bool) -> None:
+        entry = (int(can_id), bool(extended))
+        if entry not in self._dash_ids:
+            return
+        self._dash_ids.remove(entry)
+        self._save_dash_ids()
+        self._rebuild_cards()
+        self.status_label.setText(
+            f"已从仪表盘移除 0x{entry[0]:03X}（设备仍在设备库，右键它即可加回）"
+        )
+
+    def _show_frame_menu(self, pos) -> None:
+        index = self.frame_table.indexAt(pos)
+        if not index.isValid():
+            return
+        self.frame_table.selectRow(index.row())
+        source = self.frame_proxy.mapToSource(index).row()
+        item = self.frame_model.item(source, 0)
+        frame = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if not isinstance(frame, CanFrame):
+            return
+        bound = (frame.can_id, frame.extended) in self._dash_ids
+        menu = GlassMenu(self)
+        action = menu.addAction("从仪表盘移除" if bound else "绑定到仪表盘")
+        menu.addSeparator()
+        menu.addAction(
+            "复制 ID",
+            lambda: QApplication.clipboard().setText(
+                f"0x{frame.can_id:08X}" if frame.extended else f"0x{frame.can_id:03X}"
+            ),
+        )
+        chosen = menu.exec(self.frame_table.viewport().mapToGlobal(pos))
+        if chosen is action:
+            if bound:
+                self._unbind_dash_id(frame.can_id, frame.extended)
+            else:
+                self._bind_dash_id(frame.can_id, frame.extended)
 
     def _card_target_changed(self, key: str, value: float) -> None:
         self.targets[key] = value
@@ -1281,6 +1620,20 @@ class MainWindow(QMainWindow):
         self.status_label.setText(
             f"{device.name} 控制参数已更新 · {MODE_LABELS.get(device.control_mode, device.control_mode)}"
         )
+
+    def _card_zero_toggled(self, key: str, latched: bool) -> None:
+        device = self.rig.get(key)
+        if device is None:
+            return
+        if latched:
+            self._force_zero.add(key)
+            self._reset_loops(key)
+            self.status_label.setText(
+                f"{device.name} 电流已锁定为 0 · 再按一次「恢复输出」"
+            )
+        else:
+            self._force_zero.discard(key)
+            self.status_label.setText(f"{device.name} 已恢复按目标输出")
 
     def _position_speed_cap(self, device: Device) -> float:
         """Keep the commanded speed below the single-turn unwrapping limit.
@@ -1320,19 +1673,89 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Connection / backend
     # ------------------------------------------------------------------
+    def _refresh_ports(self, show_status: bool = False) -> None:
+        """Rescan COM ports, keeping the current selection when still present."""
+        selected = str(self.port_combo.currentData() or "")
+        ports = available_ports()
+        self._port_guard = True
+        self.port_combo.clear()
+        self.port_combo.addItem("选择 COM 口", "")
+        for port in ports:
+            label = f"{port['name']} · {port['description']}"
+            if len(label) > 20:
+                label = label[:19] + "…"
+            self.port_combo.addItem(label, port["name"])
+            self.port_combo.setItemData(
+                self.port_combo.count() - 1, port["detail"], Qt.ItemDataRole.ToolTipRole
+            )
+        target = selected or self._serial_port
+        index = self.port_combo.findData(target) if target else -1
+        if index < 0 and target:
+            self._serial_port = ""
+        self.port_combo.setCurrentIndex(max(index, 0))
+        self._port_guard = False
+        self._sync_port_controls()
+        if show_status:
+            self.status_label.setText(
+                f"已扫描串口：{len(ports)} 个可用" if ports else "没有检测到串口，插上 USB-CAN 后点「刷新」"
+            )
+
+    def _port_selected(self, *_args) -> None:
+        if self._port_guard:
+            return
+        port = str(self.port_combo.currentData() or "")
+        self._serial_port = port
+        self.settings.set("bus/serial_port", port)
+        if not port:
+            self.status_label.setText("请在顶部选择 USB-CAN 占用的 COM 口")
+            self._sync_port_controls()
+            return
+        if self.backend_open:
+            self._stop_backend()
+        index = self.backend_combo.findData("slcan")
+        if index >= 0:
+            blocked = self.backend_combo.blockSignals(True)
+            self.backend_combo.setCurrentIndex(index)
+            self.backend_combo.blockSignals(blocked)
+        self._backend_kind = "slcan"
+        self._refresh_backend_hint()
+        self._update_backend_chip()
+        self._sync_port_controls()
+        self.status_label.setText(f"已选 {port} · 点击「连接总线」用 SLCAN 接入 USB-CAN")
+
+    def _backend_kind_changed(self, *_args) -> None:
+        self._backend_kind = str(self.backend_combo.currentData() or "simulator")
+        self._refresh_backend_hint()
+        self._update_backend_chip()
+        self._sync_port_controls()
+
+    def _sync_port_controls(self) -> None:
+        enabled = not self.backend_open and self._backend_kind != "simulator"
+        self.port_combo.setEnabled(enabled)
+        self.refresh_ports_button.setEnabled(enabled)
+        if hasattr(self, "serial_baud_combo"):
+            self.serial_baud_combo.setEnabled(self._backend_kind == "slcan")
+            self.listen_only_check.setEnabled(self._backend_kind == "slcan")
+
     def _current_backend_config(self) -> dict:
         return {
             "interface": self.interface_combo.currentData() or "pcan",
             "channel": self.channel_edit.text().strip(),
             "bitrate": int(self.bitrate_combo.currentData() or 1_000_000),
             "sample_point": self.sample_point_spin.value(),
+            "port": str(self.port_combo.currentData() or ""),
+            "serial_baud": int(self.serial_baud_combo.currentData() or 115_200),
+            "listen_only": self.listen_only_check.isChecked(),
         }
 
     def toggle_connection(self) -> None:
         if self.backend_open:
             self._stop_backend()
-        else:
-            self._start_backend()
+            return
+        if self._backend_kind == "slcan" and not str(self.port_combo.currentData() or ""):
+            self.status_label.setText("请先在顶部选择 COM 口，再连接 USB-CAN")
+            return
+        self._start_backend()
 
     def _start_backend(self) -> None:
         if self.backend_open:
@@ -1351,7 +1774,10 @@ class MainWindow(QMainWindow):
             self.backend = None
             backend.deleteLater()
             self._set_connection_state(False, "连接失败")
-            self.status_label.setText("总线打开失败，请检查驱动、通道与波特率")
+            if str(kind) == "slcan":
+                self.status_label.setText("串口连接失败，请检查 COM 口、串口速率与适配器固件")
+            else:
+                self.status_label.setText("总线打开失败，请检查驱动、通道与波特率")
             return
         if not self.backend_open:
             self._set_connection_state(True, "总线已连接")
@@ -1400,12 +1826,17 @@ class MainWindow(QMainWindow):
         self.dashboard_stop_button.setEnabled(connected or self.control_active)
         self._set_chip(self.backend_chip, "chipOnline" if connected else "chipOffline")
         self._update_backend_chip()
+        self._sync_port_controls()
 
     def _update_backend_chip(self) -> None:
         if not self.backend_open:
             self.backend_chip.setText("未连接")
             return
-        if self._backend_kind == "python-can":
+        if self._backend_kind == "slcan":
+            port = str(self.port_combo.currentData() or "")
+            bitrate = int(self.bitrate_combo.currentData() or 1_000_000)
+            text = f"{port or 'COM ?'} · {bitrate // 1000}k"
+        elif self._backend_kind == "python-can":
             interface = self.interface_combo.currentData() or "pcan"
             text = f"硬件 · {interface}"
         else:
@@ -1446,8 +1877,17 @@ class MainWindow(QMainWindow):
         self._refresh_backend_hint()
 
     def _refresh_backend_hint(self) -> None:
-        if self._backend_kind != "python-can":
-            self.backend_hint.setText("模拟后端内置，无需安装驱动；切到硬件适配器时再检查 python-can。")
+        if self._backend_kind == "slcan":
+            port = str(self.port_combo.currentData() or "")
+            note = (
+                f"已选 COM 口：{port}。适配器需运行 SLCAN / canable 固件；"
+                f"串口速率默认 115200，CAN 位速率在顶部选择。"
+            ) if port else "先在顶部选择 COM 口。适配器需运行 SLCAN / canable 固件，无需安装 python-can。"
+            self.backend_hint.setText(note)
+            self.backend_hint.setStyleSheet("" if port else "color:#b06c12")
+            return
+        if self._backend_kind == "simulator":
+            self.backend_hint.setText("模拟后端内置，无需安装驱动；切到串口 USB-CAN 或硬件适配器时再检查驱动。")
             self.backend_hint.setStyleSheet("")
             return
         try:
@@ -1466,11 +1906,17 @@ class MainWindow(QMainWindow):
         self._channel = self.channel_edit.text().strip()
         self._sample_point = f"{self.sample_point_spin.value():g}"
         self._bitrate = int(self.bitrate_combo.currentData() or 1_000_000)
+        self._serial_port = str(self.port_combo.currentData() or "")
+        self._serial_baud = int(self.serial_baud_combo.currentData() or 115_200)
+        self._listen_only = bool(self.listen_only_check.isChecked())
         self.settings.set("bus/backend", self._backend_kind)
         self.settings.set("bus/bitrate", self._bitrate)
         self.settings.set("bus/interface", self._interface)
         self.settings.set("bus/channel", self._channel)
         self.settings.set("bus/sample_point", self._sample_point)
+        self.settings.set("bus/serial_port", self._serial_port)
+        self.settings.set("bus/serial_baud", self._serial_baud)
+        self.settings.set("bus/listen_only", self._listen_only)
 
     # ------------------------------------------------------------------
     # Simulator mode (explicit, never automatic)
@@ -1486,6 +1932,13 @@ class MainWindow(QMainWindow):
     def _enter_sim_mode(self) -> None:
         if self.backend_open:
             self._stop_backend()
+        if self._backend_kind != "simulator":
+            self._pre_sim_backend = {
+                "backend": self.backend_combo.currentData() or "slcan",
+                "port": self.port_combo.currentData() or "",
+                "baud": self.serial_baud_combo.currentData() or 115_200,
+                "listen": self.listen_only_check.isChecked(),
+            }
         index = self.backend_combo.findData("simulator")
         if index >= 0 and self.backend_combo.currentIndex() != index:
             blocked = self.backend_combo.blockSignals(True)
@@ -1506,12 +1959,36 @@ class MainWindow(QMainWindow):
         if self._backend_kind == "simulator" and self.backend_open:
             self._stop_backend()
         self._remove_demo_rig()
-        self.status_label.setText("已退出模拟模式，演示电机已移除")
+        self.clear_view_data()
+        if self._pre_sim_backend is not None:
+            saved = self._pre_sim_backend
+            blocked = self.backend_combo.blockSignals(True)
+            self.backend_combo.setCurrentIndex(
+                max(self.backend_combo.findData(saved["backend"]), 0)
+            )
+            self.backend_combo.blockSignals(blocked)
+            self._port_guard = True
+            self.port_combo.setCurrentIndex(max(self.port_combo.findData(saved["port"]), 0))
+            self._port_guard = False
+            self.serial_baud_combo.setCurrentIndex(
+                max(self.serial_baud_combo.findData(saved["baud"]), 0)
+            )
+            self.listen_only_check.setChecked(bool(saved["listen"]))
+            self._backend_kind = str(saved["backend"])
+            self._serial_port = str(saved["port"])
+            self.settings.set("bus/backend", self._backend_kind)
+            self.settings.set("bus/serial_port", self._serial_port)
+            self._pre_sim_backend = None
+        self._sync_port_controls()
+        self._refresh_backend_hint()
+        self._update_backend_chip()
+        self.status_label.setText("已退出模拟模式，演示电机与演示数据已移除")
 
     def _sync_sim_button(self, checked: bool) -> None:
         self._sim_guard = True
         self.sim_button.setChecked(bool(checked))
         self._sim_guard = False
+        self._sync_port_controls()
 
     def _seed_demo_rig(self) -> None:
         """Create the practice set only when the library is still empty."""
@@ -1520,18 +1997,29 @@ class MainWindow(QMainWindow):
         demo = default_rig()
         self._demo_keys = {device.key for device in demo.devices}
         self.rig.devices = list(demo.devices)
+        self._demo_dash_ids = []
+        for device in demo.devices:
+            entry = (device.feedback_id, False)
+            if entry not in self._dash_ids:
+                self._dash_ids.append(entry)
+                self._demo_dash_ids.append(entry)
         self._after_rig_change()
 
     def _remove_demo_rig(self) -> None:
-        if not self._demo_keys:
-            return
-        remaining = [d for d in self.rig.devices if d.key not in self._demo_keys]
-        if len(remaining) == len(self.rig.devices):
+        changed = False
+        if self._demo_keys:
+            remaining = [d for d in self.rig.devices if d.key not in self._demo_keys]
+            if len(remaining) != len(self.rig.devices):
+                self.rig.devices = remaining
+                changed = True
             self._demo_keys.clear()
-            return
-        self.rig.devices = remaining
-        self._demo_keys.clear()
-        self._after_rig_change()
+        if self._demo_dash_ids:
+            self._dash_ids = [e for e in self._dash_ids if e not in self._demo_dash_ids]
+            self._demo_dash_ids.clear()
+            changed = True
+        if changed:
+            self._save_dash_ids()
+            self._after_rig_change()
 
 
     # ------------------------------------------------------------------
@@ -1556,10 +2044,11 @@ class MainWindow(QMainWindow):
                     self.targets[device.key] = round(self._current_angle(device.key), 1)
             self.control_active = True
             self._last_ctrl_payloads.clear()
+            self._control_last = time.perf_counter()
             self._control_timer.setInterval(self.control_period)
             self._control_timer.start()
             self.device_panel.set_control_state(True)
-            self._update_control_chip()
+            self._update_control_state()
             self.status_label.setText(
                 f"闭环控制运行中 · {self.control_period} ms · 共 {len(self.rig.devices)} 台设备"
             )
@@ -1573,8 +2062,8 @@ class MainWindow(QMainWindow):
             self._control_timer.stop()
         if hasattr(self, "device_panel"):
             self.device_panel.set_control_state(False)
-        if hasattr(self, "control_chip"):
-            self._update_control_chip()
+        if hasattr(self, "dashboard_control_button"):
+            self._update_control_state()
         if send_stop and was_active and self.backend_open and self.backend is not None:
             stop_targets = {
                 device.key: 0.0
@@ -1602,6 +2091,10 @@ class MainWindow(QMainWindow):
         wall = time.time()
         for device in self.rig.devices:
             if not device.control_enabled:
+                continue
+            if device.key in self._force_zero:
+                outputs[device.key] = 0.0
+                self._reset_loops(device.key)
                 continue
             target = float(self.targets.get(device.key, 0.0))
             if device.is_dm or device.control_mode == "current":
@@ -1640,7 +2133,11 @@ class MainWindow(QMainWindow):
             self._stop_control(send_stop=False)
             self.status_label.setText("总线未连接，闭环控制已停止")
             return
-        dt = max(0.001, self.control_period / 1000.0)
+        now = time.perf_counter()
+        # Integrate with the real elapsed time: a stalled event loop must not
+        # inject a full control period of extra torque into the PID loops.
+        dt = min(0.1, max(0.001, now - self._control_last))
+        self._control_last = now
         frames = self.rig.build_control_frames(self._control_outputs(dt))
         changed: list[CanFrame] = []
         for frame in frames:
@@ -1673,19 +2170,13 @@ class MainWindow(QMainWindow):
         self.settings.set("control/period", self.control_period)
         if self.control_active:
             self.status_label.setText(f"控制周期已调整为 {self.control_period} ms")
-        if self.rig.devices:
+        if self._dash_ids:
             self.dashboard_hint.setText(
-                f"已登记 {len(self.rig.devices)} 台设备 · 拖动滑块设定目标，启动控制后按 "
-                f"{self.control_period} ms 周期下发组帧"
+                f"已绑定 {len(self._dash_ids)} 个 ID · 拖动卡片滑块设定目标，"
+                f"启动控制后按 {self.control_period} ms 周期下发组帧"
             )
 
-    def _update_control_chip(self) -> None:
-        if self.control_active:
-            self.control_chip.setText("控制运行中")
-            self._set_chip(self.control_chip, "chipOnline")
-        else:
-            self.control_chip.setText("控制停止")
-            self._set_chip(self.control_chip, "chipOffline")
+    def _update_control_state(self) -> None:
         if hasattr(self, "dashboard_control_button"):
             blocked = self.dashboard_control_button.blockSignals(True)
             self.dashboard_control_button.setChecked(self.control_active)
@@ -1806,26 +2297,48 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Device management
     # ------------------------------------------------------------------
-    def _add_device_dialog(self) -> None:
-        self._open_device_dialog()
+    def _add_device_to_dash(self) -> None:
+        device = self.device_panel.selected_device()
+        if device is None:
+            self.status_label.setText(
+                "先在设备库选一台电机；还没有设备的话，到「解析」从收到的 ID 登记"
+            )
+            return
+        entry = (device.feedback_id, False)
+        if entry in self._dash_ids:
+            self.status_label.setText(f"{device.name} 已经在仪表盘上")
+            return
+        self._bind_dash_id(*entry)
+        self.view_tabs.setCurrentIndex(1)
+        card = self.cards.get(device.key)
+        if card is not None:
+            self.card_scroll.ensureWidgetVisible(card)
 
-    def _open_device_dialog(
-        self,
-        suggest_can_id: int | None = None,
-        suggest_feedback_id: int | None = None,
-        suggest_model: str | None = None,
+    def _decode_device_requested(
+        self, feedback_id: int, extended: bool, model: str, name: str, control_id: int
     ) -> None:
-        dialog = DeviceDialog(
-            self.rig,
-            self,
-            suggest_can_id=suggest_can_id,
-            suggest_feedback_id=suggest_feedback_id,
-            suggest_model=suggest_model,
+        if extended:
+            self.status_label.setText("电机协议只支持标准帧 ID")
+            return
+        for device in self.rig.devices:
+            if device.feedback_id == feedback_id:
+                self.status_label.setText(f"0x{feedback_id:03X} 已登记为「{device.name}」")
+                return
+        name = name.strip() or f"{MODEL_INFO[model]['short']} #{control_id}"
+        device = Device(
+            model=model,
+            name=name,
+            can_id=max(1, int(control_id)),
+            feedback_id=int(feedback_id),
         )
-        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.device is not None:
-            self.rig.add(dialog.device)
-            self._after_rig_change()
-            self.status_label.setText(f"已添加设备 {dialog.device.name}")
+        self.rig.add(device)
+        self._after_rig_change()
+        self.device_panel.set_selected(device.key)
+        self._refresh_decode_panel()
+        self.status_label.setText(
+            f"已登记 {device.name} · 帧流按 {MODEL_INFO[model]['name']} 解码 · "
+            "选中后点「添加设备」放到仪表盘"
+        )
 
     def _remove_device(self, key: str) -> None:
         device = self.rig.get(key)
@@ -1845,6 +2358,11 @@ class MainWindow(QMainWindow):
         self.targets.pop(key, None)
         self.states.pop(key, None)
         self.last_seen.pop(key, None)
+        self._force_zero.discard(key)
+        bound = (device.feedback_id, False)
+        if bound in self._dash_ids:
+            self._dash_ids.remove(bound)
+            self._save_dash_ids()
         self._after_rig_change()
         self.status_label.setText(f"已删除设备 {device.name}")
 
@@ -1856,6 +2374,11 @@ class MainWindow(QMainWindow):
     def _rules_changed(self) -> None:
         self.rig.rules = self.decode_panel.rules()
         self._save_rig()
+        for key, entry in self._id_stats.items():
+            frame = entry.get("frame")
+            if key[0] == DIR_RX and frame is not None:
+                entry["decoded"] = self._decode(frame)
+                self._dirty_keys.add(key)
         self.status_label.setText(f"自定义解析规则已更新 · {len(self.rig.rules)} 条")
 
     def _restore_default_rig(self) -> None:
@@ -1977,6 +2500,40 @@ class MainWindow(QMainWindow):
         self._row_index.clear()
         self._dirty_keys.clear()
 
+    def _clear_session(self) -> None:
+        """Clear the data area and everything derived from it."""
+        has_config = bool(self.rig.devices or self.rig.rules or self._dash_ids)
+        if has_config:
+            answer = QMessageBox.question(
+                self,
+                "清空数据",
+                "清空数据会同时移除设备库、解析规则、仪表盘卡片和波形通道，"
+                "因为这些都对应收到的 ID。是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._stop_control(send_stop=False)
+        self.composer_panel.stop_periodic()
+        self.rig.devices = []
+        self.rig.rules = []
+        self._demo_keys.clear()
+        self._demo_dash_ids.clear()
+        self._dash_ids.clear()
+        self._plot_bindings.clear()
+        self._plot_index.clear()
+        self._force_zero.clear()
+        self.decode_panel.set_rules([])
+        self._after_rig_change()
+        self._save_dash_ids()
+        self._save_plot_bindings()
+        self.settings.sync()
+        self.clear_view_data()
+        self.status_label.setText(
+            "已清空：帧数据、设备库、解析规则、仪表盘卡片与波形通道"
+        )
+
     def clear_view_data(self) -> None:
         self._clear_frame_rows()
         self._id_stats.clear()
@@ -2016,6 +2573,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "bit_matrix"):
             self.bit_matrix.set_data(self._detail_frame.data if self._detail_frame else b"")
         for card in getattr(self, "cards", {}).values():
+            card.gauge.update()
+        for card in getattr(self, "monitor_cards", {}).values():
             card.gauge.update()
         if hasattr(self, "_row_index"):
             # Row colors are baked into the items; rebuild them for the new theme.
@@ -2169,163 +2728,4 @@ class MainWindow(QMainWindow):
             backend.close()
             backend.deleteLater()
         super().closeEvent(event)
-
-
-class DeviceDialog(QDialog):
-    """Add a motor or joint to the device library."""
-
-    def __init__(
-        self,
-        rig: Rig,
-        parent=None,
-        suggest_can_id: int | None = None,
-        suggest_feedback_id: int | None = None,
-        suggest_model: str | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.rig = rig
-        self.device: Device | None = None
-        self.setWindowTitle("添加设备")
-        self.setMinimumWidth(420)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 14)
-        layout.setSpacing(10)
-        layout.addWidget(QLabel("登记新设备", objectName="sectionTitle"))
-        layout.addWidget(
-            QLabel("控制 ID 是发送帧仲裁 ID，反馈 ID 用于匹配回传帧", objectName="muted")
-        )
-        form = QFormLayout()
-        form.setSpacing(7)
-        self.model_combo = QComboBox()
-        for key in MODEL_ORDER:
-            self.model_combo.addItem(MODEL_INFO[key]["name"], key)
-        if suggest_model in MODEL_ORDER:
-            self.model_combo.setCurrentIndex(self.model_combo.findData(suggest_model))
-        form.addRow("设备型号", self.model_combo)
-
-        self.name_edit = QLineEdit()
-        self.name_edit.setPlaceholderText("例如：底盘左前 3508")
-        form.addRow("显示名称", self.name_edit)
-
-        self.can_id_spin = QSpinBox()
-        self.can_id_spin.setRange(1, 8)
-        self.can_id_spin.setValue(int(suggest_can_id or 1))
-        form.addRow("控制 ID", self.can_id_spin)
-
-        feedback_row = QWidget()
-        feedback_layout = QHBoxLayout(feedback_row)
-        feedback_layout.setContentsMargins(0, 0, 0, 0)
-        feedback_layout.setSpacing(8)
-        self.feedback_spin = QSpinBox()
-        self.feedback_spin.setRange(0, 0x7FF)
-        self.feedback_spin.setToolTip("反馈帧仲裁 ID，默认按型号自动推导")
-        feedback_layout.addWidget(self.feedback_spin, 1)
-        self.auto_feedback = QCheckBox("自动")
-        self.auto_feedback.setChecked(True)
-        feedback_layout.addWidget(self.auto_feedback)
-        form.addRow("反馈 ID", feedback_row)
-
-        self.control_check = QCheckBox("纳入闭环控制组帧")
-        self.control_check.setChecked(True)
-        form.addRow("控制", self.control_check)
-
-        self.color_combo = QComboBox()
-        color_names = ("青绿", "天蓝", "玫红", "橙色", "紫色", "绿色", "粉色", "青色")
-        for index, name in enumerate(color_names):
-            self.color_combo.addItem(name, DEVICE_COLORS[index % len(DEVICE_COLORS)])
-        if rig.devices:
-            self.color_combo.setCurrentIndex(len(rig.devices) % len(DEVICE_COLORS))
-        form.addRow("主题色", self.color_combo)
-        layout.addLayout(form)
-
-        hint = QLabel(
-            "M3508/M2006 反馈 ID = 0x200 + 控制 ID；GM6020 反馈 ID = 0x204 + 控制 ID。",
-            objectName="hint",
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        self.warning = QLabel("", objectName="hint")
-        self.warning.setStyleSheet("color:#e35a68")
-        self.warning.setWordWrap(True)
-        layout.addWidget(self.warning)
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("添加")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        buttons.accepted.connect(self._confirm)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-        self.model_combo.currentIndexChanged.connect(self._model_changed)
-        self.can_id_spin.valueChanged.connect(self._sync_feedback)
-        self.auto_feedback.toggled.connect(self._sync_feedback)
-        if suggest_feedback_id:
-            expected = self._computed_feedback()
-            if suggest_model == "dm4310" and suggest_feedback_id != expected:
-                self.auto_feedback.setChecked(False)
-                self.feedback_spin.setValue(int(suggest_feedback_id))
-        self._model_changed()
-
-    def _model_key(self) -> str:
-        return str(self.model_combo.currentData() or "m3508")
-
-    def _model_changed(self, *_args) -> None:
-        model = self._model_key()
-        info = MODEL_INFO[model]
-        if info.get("family") == "dm_mit":
-            self.can_id_spin.setRange(1, 127)
-            if self.can_id_spin.value() > 127:
-                self.can_id_spin.setValue(1)
-        else:
-            self.can_id_spin.setRange(1, 8)
-        self._sync_feedback()
-
-    def _computed_feedback(self) -> int:
-        info = MODEL_INFO[self._model_key()]
-        base = info.get("feedback_base")
-        if base is None:
-            return self.can_id_spin.value()
-        return int(base) + self.can_id_spin.value()
-
-    def _sync_feedback(self, *_args) -> None:
-        auto = self.auto_feedback.isChecked()
-        self.feedback_spin.setEnabled(not auto)
-        if auto:
-            self.feedback_spin.setValue(self._computed_feedback())
-
-    def _confirm(self) -> None:
-        model = self._model_key()
-        can_id = self.can_id_spin.value()
-        feedback = 0 if self.auto_feedback.isChecked() else self.feedback_spin.value()
-        device = Device(
-            model=model,
-            name=self.name_edit.text().strip(),
-            can_id=can_id,
-            feedback_id=feedback,
-            color=str(self.color_combo.currentData() or DEVICE_COLORS[0]),
-            control_enabled=self.control_check.isChecked(),
-        )
-        if not device.name:
-            device.name = f"{MODEL_INFO[model]['short']} #{can_id}"
-        for existing in self.rig.devices:
-            if (
-                existing.family != "dm_mit"
-                and device.family != "dm_mit"
-                and existing.can_id == device.can_id
-                and existing.feedback_id == device.feedback_id
-            ):
-                self.warning.setText(f"控制 ID {can_id} 已被「{existing.name}」使用")
-                return
-            if (
-                existing.family == "dm_mit"
-                and device.family == "dm_mit"
-                and existing.feedback_id == device.feedback_id
-            ):
-                self.warning.setText(f"反馈 ID 0x{device.feedback_id:03X} 已被「{existing.name}」使用")
-                return
-        self.device = device
-        self.accept()
 

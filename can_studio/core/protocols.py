@@ -465,7 +465,7 @@ class Rig:
 
         return DecodedFrame(
             title="未识别帧",
-            subtitle="可在右侧「自定义帧 → 解析」中为该 ID 添加信号定义",
+            subtitle="可在右侧「解析」中为该 ID 添加信号定义",
             fields=[
                 ("ID", f"0x{frame.can_id:X}", ""),
                 ("长度", f"{frame.dlc} 字节", ""),

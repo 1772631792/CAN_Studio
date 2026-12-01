@@ -118,6 +118,10 @@ class PythonCanBackend(CanBackend):
                 message = self._bus.recv(timeout=0.02) if self._bus else None
             except Exception as exc:
                 self.error_occurred.emit(f"接收失败：{exc}")
+                # A dead bus must not stay green in the top bar.
+                if self._open:
+                    self._open = False
+                    self.connection_changed.emit(False, "接收中断")
                 break
             if message is not None:
                 batch.append(
@@ -179,6 +183,10 @@ class PythonCanBackend(CanBackend):
 def create_backend(kind: str, config: dict[str, Any] | None = None) -> CanBackend:
     if kind == "python-can":
         return PythonCanBackend(config)
+    if kind == "slcan":
+        from .slcan import SlcanBackend
+
+        return SlcanBackend(config)
     from .simulation import DemoBackend
 
     return DemoBackend(config)
