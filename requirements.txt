@@ -1,0 +1,3 @@
+PySide6-Essentials>=6.8,<6.12
+# 可选：连接真实 USB-CAN 适配器时安装
+# python-can>=4.3
