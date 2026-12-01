@@ -39,7 +39,16 @@ python -m pip install pyinstaller
 python build.py
 ```
 
-产物在 `dist/CAN_Studio.exe`，资源目录会一起打进单文件包；直接双击运行即可，不需要另装 Python 或 Qt。仓库里的 `dist/`、`build/`、`*.spec` 已加入 `.gitignore`，不会提交。
+产物在 `dist/CAN_Studio.exe`，使用 `can_studio/ui/assets/app.ico` 中的多尺寸应用图标（资源目录也会一起打进单文件包）；直接双击运行即可，不需要另装 Python 或 Qt。仓库里的 `dist/`、`build/`、`*.spec` 已加入 `.gitignore`，不会提交。
+
+发布 GitHub Release（需要 `requests`；默认走 `http://127.0.0.1:7897` 代理）：
+
+```bash
+python -m pip install requests
+python release.py --tag v1.0.0
+```
+
+凭证依次读取 `GITHUB_TOKEN`、`GH_TOKEN`、本机 Git 登录态；脚本会创建/更新对应 tag 的 release，并上传 `dist/CAN_Studio.exe`。重复运行会先删除同名资源再上传，不会写入任何密钥。
 
 1. 真机请把 USB-CAN 插上，在顶栏的 COM 口下拉里选中它（插拔后点「刷新」），选 CAN 位速率，点「连接总线」，让「实时帧流」先收到数据；用 PCAN / Kvaser 等其他适配器则到「设置」页选 `python-can` 后端与通道。
 2. 右侧「解析」页：在“收到的 ID”里选一个，指定电机协议或自定义位域；名称留空即用默认（如 `M3508 #1`），点「登记为设备 / 保存解析」。

@@ -9,6 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "can_studio" / "ui" / "assets"
+ICON = ASSETS / "app.ico"
 OUTPUT = ROOT / "dist" / "CAN_Studio.exe"
 
 
@@ -23,6 +24,8 @@ def main() -> int:
         "--windowed",
         "--name",
         "CAN_Studio",
+        "--icon",
+        str(ICON),
         "--add-data",
         f"{ASSETS}{os.pathsep}can_studio/ui/assets",
         str(ROOT / "main.py"),
